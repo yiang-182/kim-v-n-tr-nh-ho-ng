@@ -1,0 +1,6 @@
+{
+  "name": "Trò Chơi Phân Công Nhiệm Vụ",
+  "description": "Web quay may mắn chọn nhiệm vụ ngẫu nhiên cho nhóm 11 thành viên (10 người chơi) với chủ đề sử thi Việt Nam.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
