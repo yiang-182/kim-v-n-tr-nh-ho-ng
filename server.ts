@@ -32,6 +32,8 @@ const VALID_MODES = new Set<SelectionMode>([
   'matrix',
 ]);
 
+let memoryState: GameState | null = null;
+
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -39,24 +41,39 @@ function ensureDataDir(): void {
 }
 
 function readState(): GameState {
-  ensureDataDir();
-  if (!fs.existsSync(STATE_FILE)) {
-    const initial = createInitialGameState();
-    fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2), 'utf-8');
-    return initial;
-  }
   try {
+    ensureDataDir();
+    if (!fs.existsSync(STATE_FILE)) {
+      const initial = memoryState ?? createInitialGameState();
+      memoryState = initial;
+      try {
+        fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2), 'utf-8');
+      } catch {
+        // Fallback to memoryState if disk write is restricted
+      }
+      return initial;
+    }
     const raw = fs.readFileSync(STATE_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<GameState>;
-    return normalizeGameState(parsed);
+    const normalized = normalizeGameState(parsed);
+    memoryState = normalized;
+    return normalized;
   } catch {
-    return createInitialGameState();
+    if (memoryState) return memoryState;
+    const initial = createInitialGameState();
+    memoryState = initial;
+    return initial;
   }
 }
 
 function writeState(state: GameState): void {
-  ensureDataDir();
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+  memoryState = state;
+  try {
+    ensureDataDir();
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to persist state to disk, keeping in memory:', err);
+  }
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -97,10 +114,21 @@ function resolveEffectiveDeviceId(
   return `dev_${crypto.randomUUID()}`;
 }
 
-function setDeviceCookie(res: express.Response, deviceId: string): void {
+function setDeviceCookie(
+  req: express.Request,
+  res: express.Response,
+  deviceId: string,
+): void {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const isHttps =
+    req.secure ||
+    (typeof forwardedProto === 'string' && forwardedProto.includes('https'));
+  const sameSiteAttrs = isHttps
+    ? 'SameSite=None; Secure'
+    : 'SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${DEVICE_COOKIE_NAME}=${encodeURIComponent(deviceId)}; Path=/; Max-Age=31536000; SameSite=Lax`,
+    `${DEVICE_COOKIE_NAME}=${encodeURIComponent(deviceId)}; Path=/; Max-Age=31536000; ${sameSiteAttrs}`,
   );
 }
 
@@ -122,10 +150,15 @@ async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json());
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
+
   app.get('/api/state', (req, res) => {
     const state = readState();
     const deviceId = resolveEffectiveDeviceId(req);
-    setDeviceCookie(res, deviceId);
+    setDeviceCookie(req, res, deviceId);
     res.json({
       ...state,
       deviceSession: buildDeviceSession(state, deviceId),
@@ -138,10 +171,10 @@ async function startServer(): Promise<void> {
       typeof body?.playerName === 'string' ? body.playerName : '';
     const cleaned = cleanPlayerDisplayName(playerName);
     const deviceId = resolveEffectiveDeviceId(req, body?.deviceId);
-    setDeviceCookie(res, deviceId);
+    setDeviceCookie(req, res, deviceId);
 
     if (cleaned.length < 2) {
-      res.status(400).json({
+      res.status(200).json({
         ok: false,
         error: {
           reason: 'INVALID_NAME',
@@ -162,7 +195,8 @@ async function startServer(): Promise<void> {
       if (!cheat.alreadyRecorded) {
         writeState(nextState);
       }
-      res.status(403).json({
+      // Return HTTP 200 JSON so upstream nginx error_page 403 intercept never replaces payload with HTML
+      res.status(200).json({
         ok: false,
         banned: true,
         error: {
@@ -176,7 +210,7 @@ async function startServer(): Promise<void> {
     }
 
     if (current.assignments.length >= 10) {
-      res.status(400).json({
+      res.status(200).json({
         ok: false,
         error: {
           reason: 'GAME_FULL',
@@ -212,7 +246,7 @@ async function startServer(): Promise<void> {
       ? (modeRaw as SelectionMode)
       : 'wheel';
     const deviceId = resolveEffectiveDeviceId(req, body?.deviceId);
-    setDeviceCookie(res, deviceId);
+    setDeviceCookie(req, res, deviceId);
 
     const current = readState();
     const cheat = checkCheatAttempt(current, playerName, deviceId);
@@ -228,7 +262,8 @@ async function startServer(): Promise<void> {
       if (!cheat.alreadyRecorded) {
         writeState(nextState);
       }
-      res.status(403).json({
+      // Return HTTP 200 JSON so upstream nginx error_page 403 intercept never replaces payload with HTML
+      res.status(200).json({
         ok: false,
         banned: true,
         error: {
@@ -251,7 +286,7 @@ async function startServer(): Promise<void> {
     );
 
     if (!result.ok) {
-      res.status(400).json({
+      res.status(200).json({
         ok: false,
         error: result.error,
         state: current,
@@ -269,6 +304,25 @@ async function startServer(): Promise<void> {
       deviceSession: buildDeviceSession(result.state, deviceId),
     });
   });
+
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      console.error('API route error:', err);
+      res.status(200).json({
+        ok: false,
+        error: {
+          reason: 'SERVER_ERROR',
+          message: 'Yêu cầu không hợp lệ hoặc máy chủ đang bận. Vui lòng thử lại.',
+        },
+      });
+    },
+  );
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');

@@ -60,21 +60,73 @@ interface StateApiResponse extends GameState {
   deviceSession?: DeviceSessionInfo;
 }
 
+let inMemoryDeviceId = '';
+
 function getOrCreateDeviceId(): string {
   try {
     const existing = window.localStorage.getItem(DEVICE_STORAGE_KEY);
     if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) {
+      inMemoryDeviceId = existing;
       return existing;
+    }
+    if (inMemoryDeviceId && /^[a-zA-Z0-9_-]{8,80}$/.test(inMemoryDeviceId)) {
+      return inMemoryDeviceId;
     }
     const generated =
       typeof window.crypto?.randomUUID === 'function'
         ? `dev_${window.crypto.randomUUID()}`
         : `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    inMemoryDeviceId = generated;
     window.localStorage.setItem(DEVICE_STORAGE_KEY, generated);
     return generated;
   } catch {
-    return `dev_${Date.now()}`;
+    if (!inMemoryDeviceId) {
+      inMemoryDeviceId = `dev_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return inMemoryDeviceId;
   }
+}
+
+async function fetchApiJson<T>(
+  url: string,
+  init: RequestInit,
+  retries = 2,
+): Promise<{ status: number; ok: boolean; payload: T | null }> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        ...init,
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < retries) {
+        await new Promise((r) => window.setTimeout(r, 600));
+        continue;
+      }
+      const rawText = await res.text();
+      if (!rawText) {
+        return { status: res.status, ok: res.ok, payload: null };
+      }
+      try {
+        const parsed = JSON.parse(rawText) as T;
+        return { status: res.status, ok: res.ok, payload: parsed };
+      } catch {
+        if (attempt < retries) {
+          await new Promise((r) => window.setTimeout(r, 600));
+          continue;
+        }
+        return { status: res.status, ok: false, payload: null };
+      }
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await new Promise((r) => window.setTimeout(r, 600));
+        continue;
+      }
+    }
+  }
+  throw lastError ?? new Error('Network failure');
 }
 
 export default function App() {
@@ -137,16 +189,19 @@ export default function App() {
   const fetchState = useCallback(async () => {
     try {
       const currentDevice = getOrCreateDeviceId();
-      const res = await fetch('/api/state', {
-        headers: {
-          'x-device-id': currentDevice,
+      const { ok, payload } = await fetchApiJson<StateApiResponse>(
+        '/api/state',
+        {
+          headers: {
+            'x-device-id': currentDevice,
+          },
         },
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as StateApiResponse;
-      if (data && Array.isArray(data.assignments)) {
-        setGameState(normalizeGameState(data));
-        applyServerSession(data.deviceSession);
+        1,
+      );
+      if (!ok || !payload) return;
+      if (Array.isArray(payload.assignments)) {
+        setGameState(normalizeGameState(payload));
+        applyServerSession(payload.deviceSession);
       }
     } catch {
       // Keep current state silently during transient network hiccups
@@ -250,7 +305,15 @@ export default function App() {
 
     try {
       const currentDevice = getOrCreateDeviceId();
-      const res = await fetch('/api/verify-player', {
+      const { ok, payload } = await fetchApiJson<{
+        ok: boolean;
+        banned?: boolean;
+        playerName?: string;
+        deviceId?: string;
+        state?: GameState;
+        deviceSession?: DeviceSessionInfo;
+        error?: { reason?: string; message?: string };
+      }>('/api/verify-player', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -262,22 +325,20 @@ export default function App() {
         }),
       });
 
-      const payload = (await res.json()) as {
-        ok: boolean;
-        banned?: boolean;
-        playerName?: string;
-        deviceId?: string;
-        state?: GameState;
-        deviceSession?: DeviceSessionInfo;
-        error?: { reason?: string; message?: string };
-      };
+      if (!payload) {
+        soundFx.playBlocked();
+        setNameError(
+          'Máy chủ đang khởi động lại hoặc phản hồi chậm. Vui lòng bấm xác nhận lại.',
+        );
+        return;
+      }
 
       if (payload.state) {
         setGameState(normalizeGameState(payload.state));
       }
       applyServerSession(payload.deviceSession);
 
-      if (!res.ok || !payload.ok) {
+      if (!ok || !payload.ok) {
         soundFx.playBlocked();
         const errMsg =
           payload.error?.message ??
@@ -351,7 +412,14 @@ export default function App() {
 
     try {
       const currentDevice = getOrCreateDeviceId();
-      const res = await fetch('/api/assign', {
+      const { ok, payload } = await fetchApiJson<{
+        ok: boolean;
+        banned?: boolean;
+        state?: GameState;
+        assignment?: PlayerAssignment;
+        deviceSession?: DeviceSessionInfo;
+        error?: { reason?: string; message?: string };
+      }>('/api/assign', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -364,20 +432,20 @@ export default function App() {
         }),
       });
 
-      const payload = (await res.json()) as {
-        ok: boolean;
-        banned?: boolean;
-        state?: GameState;
-        assignment?: PlayerAssignment;
-        deviceSession?: DeviceSessionInfo;
-        error?: { reason?: string; message?: string };
-      };
+      if (!payload) {
+        setApiError(
+          'Máy chủ đang khởi động lại hoặc phản hồi chậm. Vui lòng bấm quay lại.',
+        );
+        soundFx.playBlocked();
+        setIsAnimatingDraw(false);
+        return null;
+      }
 
       if (payload.state) {
         setGameState(normalizeGameState(payload.state));
       }
 
-      if (!res.ok || !payload.ok || !payload.assignment) {
+      if (!ok || !payload.ok || !payload.assignment) {
         const msg =
           payload.error?.message ??
           'Không thể quay nhiệm vụ. Vui lòng kiểm tra lại.';
@@ -548,7 +616,7 @@ export default function App() {
                     <div className="flex items-center gap-2.5 text-red-400">
                       <Ban className="h-6 w-6 shrink-0" />
                       <span className="font-mono-tabular text-xs font-bold tracking-wider uppercase">
-                        Cảnh Báo Hệ Thống · ERROR 403
+                        Cảnh Báo Hệ Thống · ERROR
                       </span>
                     </div>
                     <h2 className="font-display text-2xl font-bold tracking-wide text-red-200 uppercase">
